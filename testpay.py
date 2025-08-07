@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import time
+
+# from pyln.client import Millisatoshi
+# from pyln.proto.invoice import (
+#     Invoice, RouteHint, RouteHintSet, bech32_encode, bitarray_to_u5, bitstring,
+#     coincurve, encode_fallback, hashlib, shorten_amount, tagged, tagged_bytes)
+# from pyln.proto.onion import RoutingOnion, chacha20_stream, ecdh, TlvPayload
+
+from fakeinvoice import testinvoice
+from enum import Enum
+
+
+class Result(Enum):
+    """Payment attempt results are interpreted as these probe results based on
+    the specific failure response."""
+    NOTATTEMPTED = 1
+    FAILED = 2
+    PARTIAL = 3
+    SUCCESS = 4
+
+
+class PayResult:
+    """The interpreted probe result status along with the plugin's response."""
+    def __init__(self, result, rpc_response, amount_msat, invoice=None):
+        self.result = result
+        self.rpc_response = rpc_response
+        self.paid_msat = amount_msat
+        self.invoice = invoice
+        self.amount_msat = None
+        self.htlc_amount_msat = None
+        self.htlc_total_msat = None
+
+    def __repr__(self):
+        return f'<self.result, self.paid_msat, self.invoice>'
+
+
+def available_htlc_slots():
+    """minimum htlc slots available when using any channel"""
+    cli = subprocess.run(['lightning-cli', 'listpeerchannels'], check=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    channels = json.loads(cli.stdout)['channels']
+    max_htlcs = 483
+    for channel in channels:
+        channel_max = channel['max_accepted_htlcs']
+        # My node is set to 8, but we can't see the remote side.
+        channel_max = 8
+        channel_htlc_count = len(channel['htlcs'])
+        available = channel_max - channel_htlc_count
+        max_htlcs = min(max_htlcs, available)
+    # print(max_htlcs)
+    return max_htlcs
+
+
+def pending_payments():
+    """HTLCs still in flight from ongoing payment attempts."""
+    cli = subprocess.run(['lightning-cli', 'listsendpays', '-k', 'status="pending"'],
+                         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return json.loads(cli.stdout)['payments']
+
+
+def wait_pending(timeout: int):
+    """Wait up for htlcs from ongoing payment attempts to clear."""
+    for _ in range(0, int(2 * timeout)):
+        pending = pending_payments()
+        if len(pending) < 1:
+            break
+        time.sleep(0.5)
+        if _ == 239:
+            raise Exception(f'Previous payment attempt has not cleared after 120s: {pending}')
+
+def listsendpays_data(invoice=None, label=None):
+    """Fetch and filter listsendpays output by the payment invoice."""
+    if not invoice and not label:
+        return []
+    # FIXME: Add label lookup
+    if invoice:
+        pays = subprocess.run(['lightning-cli', 'listsendpays'], check=True,
+                              timeout=60, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+        # print(json.loads(pays.stdout)['payments'][-1])
+        attempts = []
+        for pay in json.loads(pays.stdout)['payments']:
+            if 'bolt11' in pay and pay['bolt11'] == invoice:
+                attempts.append(pay)
+        return attempts
+    return []
+
+
+def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
+    """Single payment attempt with pay or xpay"""
+    if available_htlc_slots() < 3:
+        print('too few htlc slots avialable')
+        raise Exception('Too few outbound htlc slots available')
+
+    # Xpay only does one payment attempt at a time.
+    wait_pending(120)
+
+    invoice = testinvoice(node_id, amount)
+    if plugin not in ['pay', 'xpay']:
+        raise Exception(f'{plugin} call support needs to be added')
+    if plugin == 'pay':
+        pay_command = ['lightning-cli', 'pay', '-k', f'bolt11={invoice}',
+                       f'retry_for={timeout}', 'maxfeepercent=2']
+    elif plugin == 'xpay':
+        pay_command = ['lightning-cli', 'xpay', '-k', f'invstring={invoice}',
+                       f'retry_for={timeout}', f'maxfee={int(amount*.02)}']
+
+    pay_result = subprocess.run(pay_command, check=False, timeout=timeout*2+60,
+                                stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    if plugin == 'pay':
+        assert pay_result.returncode == 1
+    # print(pay_result)
+    pay_output = json.loads(pay_result.stdout)
+    faux_node = '026a04ab98d9e4774ad806e302dddeb63bea16b5cb5f223ee77478e861bb583eb3'
+
+    if pay_output['code'] == 203:
+        print(pay_output)
+        # A CLN node running the paytest plugin will return 0x400F:
+        # incorrect_or_unknown_payment_details once it agregates all parts
+        if plugin == 'xpay' and 'incorrect_or_unknown_payment_details' in pay_output['message']:
+            return PayResult(Result.SUCCESS, pay_output, amount, invoice=invoice)
+        if pay_output['failcode'] == 16399 and pay_output['erring_node'] == faux_node:
+            return PayResult(Result.SUCCESS, pay_output, amount, invoice=invoice)
+        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
+
+    # xpay - disabled channels on route
+    # {'code': 205, 'message': 'Failed: We could not find a usable set of paths.  The shortest path is 905987x1167x0->858132x1647x1->904965x1107x0->1x1x1, but 904965x1107x0/0 marked disabled by gossip message.'}
+    if pay_output['code'] == 205:
+        if "Failed: We could not find a usable set of paths." in pay_output['message']:
+            # We don't have the htlc amount in the xpay response
+            return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
+
+    # xpay - probe success - unknown_next_peer
+    # "message": "Failed after 1 attempts. We got a weird error (unknown_next_peer) for the invoice\'s route hint (1x1x1/1): disabling it for this payment. Then routing failed: We could not find a usable set of paths.  The destination has disabled 1 of 1 channels, leaving capacity only 0msat of 102000000msat."
+    if pay_output['code'] == 209:
+        if "(unknown_next_peer) for the invoice's route hint (1x1x1" in pay_output['message']:
+            # We don't have the htlc amount in the xpay response
+            return PayResult(Result.PARTIAL, pay_output, 0, invoice=invoice)
+        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
+
+    # Multipart payment response
+    if pay_output['code'] == 210:
+        node_reached = False
+        for part in pay_output['attempts']:
+            if f'Unknown destination {faux_node}' in part['failreason']:
+                if part['amount_msat'] == amount:
+                    print(f'{node_id}: probe successful ({amount}sat)')
+                    return PayResult(Result.SUCCESS, pay_output,
+                                     part['amount_msat'], invoice=invoice)
+                print(f'{node_id}: inconclusive (mpp attempted, at least one of which arrived)')
+                return PayResult(Result.PARTIAL, pay_output, part['amount_msat'])
+        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
+
+    raise Exception(f'unhandled pay response code: {pay_output}')
+
+
+def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
+    """Create an invoice to a fake node behind a target node and ask core
+    lightning to attempt a payment to it."""
+    if available_htlc_slots() < 3:
+        print('too few htlc slots avialable')
+        return
+    if plugin == 'pay':
+        timeout = 10
+    else:
+        timeout = 40
+    node_query = subprocess.run(['lightning-cli', 'listnodes', node_id],
+                                check=False, timeout=timeout,
+                                stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    alias = json.loads(node_query.stdout)['nodes'][0]['alias']
+    print(f'testing {node_id}: {alias}')
+
+    pay = make_a_payment(node_id, amount, plugin=plugin)
+    if pay.result == Result.FAILED and plugin == 'pay':
+        # The initial attempt is quick to minimize wasted pay plugin retries
+        # when the probe was in fact successful. If it actually fails, give it
+        # more time. Xpay fails fast, so a retry is unneeded.
+        print('first attempt failed, retrying with longer timeout.')
+        pay = make_a_payment(node_id, amount, plugin=plugin, timeout=40)
+
+    pay.amount_msat = amount
+
+    # if pay.result == Result.FAILED:
+    #     print(pay.rpc_response)
+    pay_attempts = listsendpays_data(invoice=pay.invoice)
+    # print(pay_attempts)
+    # if plugin == 'xpay':
+    # xpay doesn't provide a payment id or label to correlate the attempt
+    # to the failure message, but it does stop as soon as we get an
+    # unknown_next_peer failure (probe success case.) Just use the last
+    # payment attempt for this invoice.
+    # FIXME: Verify these come in ordered
+    if len(pay_attempts) < 1:
+        print(pay)
+        print(pay.rpc_response)
+        # raise Exception("No htlc created to attempt this payment")
+        if pay.rpc_response['code'] == 205 and 'message' in pay.rpc_response:
+            # Xpay gives up here with no usable paths to try.
+            if 'We could not find a usable set of paths' in pay.rpc_response['message']:
+                print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
+                      f' attempts={len(pay_attempts)}')
+            return
+            # FIXME: test running out of paths with pay
+        print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
+              f' attempts={len(pay_attempts)}')
+        raise Exception("didn't try a payment?")
+
+    pay.htlc_amount_msat = pay_attempts[-1]['amount_msat']
+    pay.htlc_total_msat = pay_attempts[-1]['amount_sent_msat']
+    if pay.htlc_amount_msat >= amount:
+        pay.result = Result.SUCCESS
+        pay.paid_msat = pay.htlc_amount_msat
+    # FIXME: extract details for pay plugin attempts also.
+
+    print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
+          f'fee={pay.htlc_total_msat - pay.htlc_amount_msat} '
+          f'({(pay.htlc_total_msat - pay.htlc_amount_msat) / pay.htlc_amount_msat:.4%})'
+          f' attempts={len(pay_attempts)}')
+    if len(pay_attempts) > 1:
+        print(pay_attempts)
+    if pay.result is not Result.SUCCESS:
+        print(pay.rpc_response)
+        print(pay.invoice)
+        print(pay_attempts)
+
+
+def run():
+    """Execute payment attempts to a list of target nodes."""
+
+    big = 50000000
+    small = 1000000
+    # test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7')
+
+    # Bitrefill Routing
+    test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin='xpay')
+    # tippin.me
+    test_single_node_payment('03c2abfa93eacec04721c019644584424aab2ba4dff3ac9bdab4e9c97007491dda', plugin='xpay')
+    # OpenNode.com
+    test_single_node_payment('03abf6f44c355dec0d5aa155bdbdd6e0c8fefe318eff402de65c6eb2e1be55dc3e', plugin='xpay')
+    # WalletOfSatoshi.com
+    test_single_node_payment('035e4ff418fc8b5554c5d9eea66396c227bd429a3251c8cbc711002ba215bfc226', plugin='xpay')
+    # Boltz
+    test_single_node_payment('026165850492521f4ac8abd9bd8088123446d126f648ca35e60f88177dc149ceb2', plugin='xpay')
+    # Boltz|CLN
+    test_single_node_payment('02d96eadea3d780104449aca5c93461ce67c1564e2e1d73225fa67dd3b997a6018', plugin='xpay')
+    # breez.diem.lsp
+    test_single_node_payment('0264a62a4307d701c04a46994ce5f5323b1ca28c80c66b73c631dbcb0990d6e835', plugin='xpay')
+    # ACINQ
+    test_single_node_payment('03864ef025fde8fb587d989186ce6a4a186895ee44a926bfc370e2c366597a3f8f', plugin='xpay')
+    # Binance
+    test_single_node_payment('03a1f3afd646d77bdaf545cceaf079bab6057eae52c6319b63b5803d0989d6a72f', plugin='xpay')
+    # bfx-lnd0
+    test_single_node_payment('033d8656219478701227199cbd6f670335c8d408a92ae88b962c49d4dc0e83e025', plugin='xpay')
+    # bfx-lnd1
+    test_single_node_payment('03cde60a6323f7122d5178255766e38114b4722ede08f7c9e0c5df9b912cc201d6', plugin='xpay')
+    # Kraken
+    test_single_node_payment('02f1a8c87607f415c8f22c00593002775941dea48869ce23096af27b0cfdcc0b69', plugin='xpay')
+    # Azteco
+    test_single_node_payment('02abfbe63425b1ba4f245af72a0a85ba16cd13365704655b2abfc13e53ad338e02', plugin='xpay')
+    # okx
+    test_single_node_payment('0294ac3e099def03c12a37e30fe5364b1223fd60069869142ef96580c8439c2e0a', plugin='xpay')
+    # block
+    test_single_node_payment('027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190', plugin='xpay')
+    # Strike
+    test_single_node_payment('03c8e5f583585cac1de2b7503a6ccd3c12ba477cfd139cd4905be504c2f48e86bd', plugin='xpay')
+    # River 1
+    test_single_node_payment('03037dc08e9ac63b82581f79b662a4d0ceca8a8ca162b1af3551595b8f2d97b70a', plugin='xpay')
+    # River 2
+    test_single_node_payment('03aab7e9327716ee946b8fbfae039b0db85356549e72c5cca113ea67893d0821e5', plugin='xpay')
+    # Blockstream Store
+    test_single_node_payment('02df5ffe895c778e10f7742a6c5b8a0cefbe9465df58b92fadeb883752c8107c8f', plugin='xpay', amount=big)
+    # Nicehash
+    test_single_node_payment('037659a0ac8eb3b8d0a720114efc861d3a940382dcfa1403746b4f8f6b2e8810ba', plugin='xpay', amount=small)
+
+
+    # Random CLN node
+    # test_single_node_payment('028945e8999d81eb1e0c1999b54a6f24ef555456b11a0d58ec00bca5eee94384f6', plugin='xpay')
+
+
+if __name__ == '__main__':
+    run()
