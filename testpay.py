@@ -12,6 +12,34 @@ import time
 from fakeinvoice import testinvoice
 from enum import Enum
 
+from pathlib import Path
+import grpc
+from pyln.grpc import node_pb2_grpc, node_pb2
+from google.protobuf.json_format import MessageToDict
+# import node_pb2
+
+GRPC_PORT = 9736
+
+p = Path.home() / ".lightning/bitcoin"
+cert_path = p / "client.pem"
+key_path = p / "client-key.pem"
+ca_cert_path = p / "ca.pem"
+
+creds = grpc.ssl_channel_credentials(
+    root_certificates=ca_cert_path.open('rb').read(),
+    private_key=key_path.open('rb').read(),
+    certificate_chain=cert_path.open('rb').read()
+)
+
+channel = grpc.secure_channel(
+	f"localhost:{GRPC_PORT}",
+	creds,
+	options=(('grpc.ssl_target_name_override', 'cln'),)
+)
+stub = node_pb2_grpc.NodeStub(channel)
+
+print(stub.Getinfo(node_pb2.GetinfoRequest()))
+
 
 class Result(Enum):
     """Payment attempt results are interpreted as these probe results based on
@@ -56,9 +84,15 @@ def available_htlc_slots():
 
 def pending_payments():
     """HTLCs still in flight from ongoing payment attempts."""
-    cli = subprocess.run(['lightning-cli', 'listsendpays', '-k', 'status="pending"'],
-                         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return json.loads(cli.stdout)['payments']
+
+    request = node_pb2.ListsendpaysRequest()
+    request.status = node_pb2.ListsendpaysRequest.ListsendpaysStatus.PENDING
+    listsendpays = stub.ListSendPays(request)
+    print(MessageToDict(listsendpays))
+    pending = MessageToDict(listsendpays)
+    if 'payments' in pending:
+        return pending['payments']
+    return []
 
 
 def wait_pending(timeout: int):
@@ -76,16 +110,20 @@ def listsendpays_data(invoice=None, label=None):
     if not invoice and not label:
         return []
     # FIXME: Add label lookup
-    if invoice:
-        pays = subprocess.run(['lightning-cli', 'listsendpays'], check=True,
-                              timeout=60, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
-        # print(json.loads(pays.stdout)['payments'][-1])
-        attempts = []
-        for pay in json.loads(pays.stdout)['payments']:
-            if 'bolt11' in pay and pay['bolt11'] == invoice:
-                attempts.append(pay)
-        return attempts
-    return []
+    if not invoice:
+        return []
+
+    # pays = subprocess.run(['lightning-cli', 'listsendpays'], check=True,
+    #                       timeout=60, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    attempts = []
+
+    listsendpays = stub.ListSendPays(node_pb2.ListsendpaysRequest())
+    # print(MessageToDict(listsendpays))
+
+    for pay in MessageToDict(listsendpays)['payments']:
+        if 'bolt11' in pay and pay['bolt11'] == invoice:
+            attempts.append(pay)
+    return attempts
 
 
 def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
@@ -172,7 +210,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     alias = json.loads(node_query.stdout)['nodes'][0]['alias']
     print(f'testing {node_id}: {alias}')
 
-    pay = make_a_payment(node_id, amount, plugin=plugin)
+    pay = make_a_payment(node_id, amount, plugin=plugin, timeout=timeout)
     if pay.result == Result.FAILED and plugin == 'pay':
         # The initial attempt is quick to minimize wasted pay plugin retries
         # when the probe was in fact successful. If it actually fails, give it
@@ -207,8 +245,10 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
               f' attempts={len(pay_attempts)}')
         raise Exception("didn't try a payment?")
 
-    pay.htlc_amount_msat = pay_attempts[-1]['amount_msat']
-    pay.htlc_total_msat = pay_attempts[-1]['amount_sent_msat']
+    # pay.htlc_amount_msat = pay_attempts[-1]['amount_msat']
+    pay.htlc_amount_msat = int(pay_attempts[-1]['amountMsat']['msat'])
+    # pay.htlc_total_msat = pay_attempts[-1]['amount_sent_msat']
+    pay.htlc_total_msat = int(pay_attempts[-1]['amountSentMsat']['msat'])
     if pay.htlc_amount_msat >= amount:
         pay.result = Result.SUCCESS
         pay.paid_msat = pay.htlc_amount_msat
