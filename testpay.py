@@ -202,7 +202,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     lightning to attempt a payment to it."""
 
     # Allow time for pending htlcs to clear from previous attmepts
-    if available_htlc_slots < 3:
+    if available_htlc_slots() < 3:
         for _ in range(180):
             if available_htlc_slots() > 3:
                 break
