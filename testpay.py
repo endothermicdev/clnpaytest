@@ -16,7 +16,6 @@ from pathlib import Path
 import grpc
 from pyln.grpc import node_pb2_grpc, node_pb2
 from google.protobuf.json_format import MessageToDict
-# import node_pb2
 
 GRPC_PORT = 9736
 
@@ -38,7 +37,11 @@ channel = grpc.secure_channel(
 )
 stub = node_pb2_grpc.NodeStub(channel)
 
-print(stub.Getinfo(node_pb2.GetinfoRequest()))
+
+def test_info(pay_plugin: str, size_msat: int):
+    info = stub.Getinfo(node_pb2.GetinfoRequest())
+    return(f"Running payment test {size_msat:,}msat with {pay_plugin} - "
+           f"via {info.id.hex()} ({info.alias})")
 
 
 class Result(Enum):
@@ -67,18 +70,20 @@ class PayResult:
 
 def available_htlc_slots():
     """minimum htlc slots available when using any channel"""
-    cli = subprocess.run(['lightning-cli', 'listpeerchannels'], check=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    channels = json.loads(cli.stdout)['channels']
+
+    listpeerchannels = stub.ListPeerChannels(node_pb2.ListpeerchannelsRequest())
+    channels = MessageToDict(listpeerchannels)['channels']
     max_htlcs = 483
     for channel in channels:
-        channel_max = channel['max_accepted_htlcs']
+        channel_max = channel['maxAcceptedHtlcs']
         # My node is set to 8, but we can't see the remote side.
         channel_max = 8
+        if 'htlcs' not in channel:
+            max_htlcs = min(max_htlcs, channel_max)
+            continue
         channel_htlc_count = len(channel['htlcs'])
         available = channel_max - channel_htlc_count
         max_htlcs = min(max_htlcs, available)
-    # print(max_htlcs)
     return max_htlcs
 
 
@@ -88,7 +93,6 @@ def pending_payments():
     request = node_pb2.ListsendpaysRequest()
     request.status = node_pb2.ListsendpaysRequest.ListsendpaysStatus.PENDING
     listsendpays = stub.ListSendPays(request)
-    print(MessageToDict(listsendpays))
     pending = MessageToDict(listsendpays)
     if 'payments' in pending:
         return pending['payments']
@@ -118,7 +122,6 @@ def listsendpays_data(invoice=None, label=None):
     attempts = []
 
     listsendpays = stub.ListSendPays(node_pb2.ListsendpaysRequest())
-    # print(MessageToDict(listsendpays))
 
     for pay in MessageToDict(listsendpays)['payments']:
         if 'bolt11' in pay and pay['bolt11'] == invoice:
@@ -197,25 +200,36 @@ def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
 def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     """Create an invoice to a fake node behind a target node and ask core
     lightning to attempt a payment to it."""
-    if available_htlc_slots() < 3:
-        print('too few htlc slots avialable')
-        return
+
+    # Allow time for pending htlcs to clear from previous attmepts
+    if available_htlc_slots < 3:
+        for _ in range(180):
+            if available_htlc_slots() > 3:
+                break
+            time.sleep(1)
+        raise Exception('too few htlc slots avialable')
+
     if plugin == 'pay':
         timeout = 10
     else:
         timeout = 40
-    node_query = subprocess.run(['lightning-cli', 'listnodes', node_id],
-                                check=False, timeout=timeout,
-                                stderr=subprocess.PIPE, stdout=subprocess.PIPE)
-    alias = json.loads(node_query.stdout)['nodes'][0]['alias']
+    request = node_pb2.ListnodesRequest()
+    request.id=bytes.fromhex(node_id)
+    nodes = stub.ListNodes(request).nodes
+    if len(nodes) < 1:
+        raise Exception(f"Could not find node {node_id} in gossip")
+    alias = nodes[0].alias
+
     print(f'testing {node_id}: {alias}')
 
+    start_time = time.time()
     pay = make_a_payment(node_id, amount, plugin=plugin, timeout=timeout)
     if pay.result == Result.FAILED and plugin == 'pay':
         # The initial attempt is quick to minimize wasted pay plugin retries
         # when the probe was in fact successful. If it actually fails, give it
         # more time. Xpay fails fast, so a retry is unneeded.
         print('first attempt failed, retrying with longer timeout.')
+        start_time = time.time()
         pay = make_a_payment(node_id, amount, plugin=plugin, timeout=40)
 
     pay.amount_msat = amount
@@ -245,21 +259,19 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
               f' attempts={len(pay_attempts)}')
         raise Exception("didn't try a payment?")
 
-    # pay.htlc_amount_msat = pay_attempts[-1]['amount_msat']
     pay.htlc_amount_msat = int(pay_attempts[-1]['amountMsat']['msat'])
-    # pay.htlc_total_msat = pay_attempts[-1]['amount_sent_msat']
     pay.htlc_total_msat = int(pay_attempts[-1]['amountSentMsat']['msat'])
     if pay.htlc_amount_msat >= amount:
         pay.result = Result.SUCCESS
         pay.paid_msat = pay.htlc_amount_msat
     # FIXME: extract details for pay plugin attempts also.
 
+    elapsed = time.time() - start_time
+
     print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
           f'fee={pay.htlc_total_msat - pay.htlc_amount_msat} '
           f'({(pay.htlc_total_msat - pay.htlc_amount_msat) / pay.htlc_amount_msat:.4%})'
-          f' attempts={len(pay_attempts)}')
-    if len(pay_attempts) > 1:
-        print(pay_attempts)
+          f' attempts={len(pay_attempts)}, duration={elapsed:.3}s')
     if pay.result is not Result.SUCCESS:
         print(pay.rpc_response)
         print(pay.invoice)
@@ -271,49 +283,57 @@ def run():
 
     big = 50000000
     small = 1000000
+
+    payment_plugin = "xpay"
+    size = small
+    print(test_info(payment_plugin, size))
+    print(f"started {time.asctime(time.localtime())}")
+    start_time = time.time()
     # test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7')
 
     # Bitrefill Routing
-    test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin='xpay')
+    test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin=payment_plugin, amount=size)
     # tippin.me
-    test_single_node_payment('03c2abfa93eacec04721c019644584424aab2ba4dff3ac9bdab4e9c97007491dda', plugin='xpay')
+    test_single_node_payment('03c2abfa93eacec04721c019644584424aab2ba4dff3ac9bdab4e9c97007491dda', plugin=payment_plugin, amount=size)
     # OpenNode.com
-    test_single_node_payment('03abf6f44c355dec0d5aa155bdbdd6e0c8fefe318eff402de65c6eb2e1be55dc3e', plugin='xpay')
+    test_single_node_payment('03abf6f44c355dec0d5aa155bdbdd6e0c8fefe318eff402de65c6eb2e1be55dc3e', plugin=payment_plugin, amount=size)
     # WalletOfSatoshi.com
-    test_single_node_payment('035e4ff418fc8b5554c5d9eea66396c227bd429a3251c8cbc711002ba215bfc226', plugin='xpay')
+    test_single_node_payment('035e4ff418fc8b5554c5d9eea66396c227bd429a3251c8cbc711002ba215bfc226', plugin=payment_plugin, amount=size)
     # Boltz
-    test_single_node_payment('026165850492521f4ac8abd9bd8088123446d126f648ca35e60f88177dc149ceb2', plugin='xpay')
+    test_single_node_payment('026165850492521f4ac8abd9bd8088123446d126f648ca35e60f88177dc149ceb2', plugin=payment_plugin, amount=size)
     # Boltz|CLN
-    test_single_node_payment('02d96eadea3d780104449aca5c93461ce67c1564e2e1d73225fa67dd3b997a6018', plugin='xpay')
+    test_single_node_payment('02d96eadea3d780104449aca5c93461ce67c1564e2e1d73225fa67dd3b997a6018', plugin=payment_plugin, amount=size)
     # breez.diem.lsp
-    test_single_node_payment('0264a62a4307d701c04a46994ce5f5323b1ca28c80c66b73c631dbcb0990d6e835', plugin='xpay')
+    test_single_node_payment('0264a62a4307d701c04a46994ce5f5323b1ca28c80c66b73c631dbcb0990d6e835', plugin=payment_plugin, amount=size)
     # ACINQ
-    test_single_node_payment('03864ef025fde8fb587d989186ce6a4a186895ee44a926bfc370e2c366597a3f8f', plugin='xpay')
+    test_single_node_payment('03864ef025fde8fb587d989186ce6a4a186895ee44a926bfc370e2c366597a3f8f', plugin=payment_plugin, amount=size)
     # Binance
-    test_single_node_payment('03a1f3afd646d77bdaf545cceaf079bab6057eae52c6319b63b5803d0989d6a72f', plugin='xpay')
+    test_single_node_payment('03a1f3afd646d77bdaf545cceaf079bab6057eae52c6319b63b5803d0989d6a72f', plugin=payment_plugin, amount=size)
     # bfx-lnd0
-    test_single_node_payment('033d8656219478701227199cbd6f670335c8d408a92ae88b962c49d4dc0e83e025', plugin='xpay')
+    test_single_node_payment('033d8656219478701227199cbd6f670335c8d408a92ae88b962c49d4dc0e83e025', plugin=payment_plugin, amount=size)
     # bfx-lnd1
-    test_single_node_payment('03cde60a6323f7122d5178255766e38114b4722ede08f7c9e0c5df9b912cc201d6', plugin='xpay')
+    test_single_node_payment('03cde60a6323f7122d5178255766e38114b4722ede08f7c9e0c5df9b912cc201d6', plugin=payment_plugin, amount=size)
     # Kraken
-    test_single_node_payment('02f1a8c87607f415c8f22c00593002775941dea48869ce23096af27b0cfdcc0b69', plugin='xpay')
+    test_single_node_payment('02f1a8c87607f415c8f22c00593002775941dea48869ce23096af27b0cfdcc0b69', plugin=payment_plugin, amount=size)
     # Azteco
-    test_single_node_payment('02abfbe63425b1ba4f245af72a0a85ba16cd13365704655b2abfc13e53ad338e02', plugin='xpay')
+    test_single_node_payment('02abfbe63425b1ba4f245af72a0a85ba16cd13365704655b2abfc13e53ad338e02', plugin=payment_plugin, amount=size)
     # okx
-    test_single_node_payment('0294ac3e099def03c12a37e30fe5364b1223fd60069869142ef96580c8439c2e0a', plugin='xpay')
+    test_single_node_payment('0294ac3e099def03c12a37e30fe5364b1223fd60069869142ef96580c8439c2e0a', plugin=payment_plugin, amount=size)
     # block
-    test_single_node_payment('027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190', plugin='xpay')
+    test_single_node_payment('027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190', plugin=payment_plugin, amount=size)
     # Strike
-    test_single_node_payment('03c8e5f583585cac1de2b7503a6ccd3c12ba477cfd139cd4905be504c2f48e86bd', plugin='xpay')
+    test_single_node_payment('03c8e5f583585cac1de2b7503a6ccd3c12ba477cfd139cd4905be504c2f48e86bd', plugin=payment_plugin, amount=size)
     # River 1
-    test_single_node_payment('03037dc08e9ac63b82581f79b662a4d0ceca8a8ca162b1af3551595b8f2d97b70a', plugin='xpay')
+    test_single_node_payment('03037dc08e9ac63b82581f79b662a4d0ceca8a8ca162b1af3551595b8f2d97b70a', plugin=payment_plugin, amount=size)
     # River 2
-    test_single_node_payment('03aab7e9327716ee946b8fbfae039b0db85356549e72c5cca113ea67893d0821e5', plugin='xpay')
+    test_single_node_payment('03aab7e9327716ee946b8fbfae039b0db85356549e72c5cca113ea67893d0821e5', plugin=payment_plugin, amount=size)
     # Blockstream Store
-    test_single_node_payment('02df5ffe895c778e10f7742a6c5b8a0cefbe9465df58b92fadeb883752c8107c8f', plugin='xpay', amount=big)
+    test_single_node_payment('02df5ffe895c778e10f7742a6c5b8a0cefbe9465df58b92fadeb883752c8107c8f', plugin=payment_plugin, amount=size)
     # Nicehash
-    test_single_node_payment('037659a0ac8eb3b8d0a720114efc861d3a940382dcfa1403746b4f8f6b2e8810ba', plugin='xpay', amount=small)
+    test_single_node_payment('037659a0ac8eb3b8d0a720114efc861d3a940382dcfa1403746b4f8f6b2e8810ba', plugin=payment_plugin, amount=size)
 
+    elapsed = int(time.time() - start_time)
+    print(f"completed test payments in {elapsed}s")
 
     # Random CLN node
     # test_single_node_payment('028945e8999d81eb1e0c1999b54a6f24ef555456b11a0d58ec00bca5eee94384f6', plugin='xpay')
