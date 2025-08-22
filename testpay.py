@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import re
 import subprocess
 import time
 
@@ -48,16 +49,18 @@ class Result(Enum):
     """Payment attempt results are interpreted as these probe results based on
     the specific failure response."""
     NOTATTEMPTED = 1
-    FAILED = 2
-    PARTIAL = 3
-    SUCCESS = 4
+    UNKNOWN = 2
+    FAILED = 3
+    PARTIAL = 4
+    SUCCESS = 5
 
 
 class PayResult:
     """The interpreted probe result status along with the plugin's response."""
-    def __init__(self, result, rpc_response, amount_msat, invoice=None):
+    def __init__(self, result, rpc_response, code, amount_msat, invoice=None):
         self.result = result
         self.rpc_response = rpc_response
+        self.code = code
         self.paid_msat = amount_msat
         self.invoice = invoice
         self.amount_msat = None
@@ -117,8 +120,6 @@ def listsendpays_data(invoice=None, label=None):
     if not invoice:
         return []
 
-    # pays = subprocess.run(['lightning-cli', 'listsendpays'], check=True,
-    #                       timeout=60, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
     attempts = []
 
     listsendpays = stub.ListSendPays(node_pb2.ListsendpaysRequest())
@@ -127,6 +128,97 @@ def listsendpays_data(invoice=None, label=None):
         if 'bolt11' in pay and pay['bolt11'] == invoice:
             attempts.append(pay)
     return attempts
+
+
+def process_xpay_result(err, amount, invoice: str):
+    """evaluate xpay output for payment test"""
+    pattern = r"code: Some\((\d{3})\)"
+    re_error_code = re.search(pattern, err.details())
+    if re_error_code:
+        code = int(re_error_code.group(1))
+    else:
+        raise Exception(f"Couldn't extract the xpay error from {err.details()}")
+    if code == 203:
+        # A CLN node running the paytest plugin will r2yyeturn 0x400F:
+        # incorrect_or_unknown_payment_details once it agregates all parts
+        return PayResult(Result.SUCCESS, err.details(), code, amount, invoice)
+
+    if code == 209:
+        if "(unknown_next_peer) for the invoice's route hint (1x1x1" in err.details():
+            # This is the probe success case, but we still need to validate
+            # the amount sent with a call to listsendpays before we can be sure
+            # the full payment would have succeeded.
+            return PayResult(Result.PARTIAL, err.details(), code, amount, invoice)
+
+        # I think this generally means we were returned channel errors before
+        # ever reaching our channel hint.  Generous debugging info here in case
+        # this needs reevaluation.
+        print("code 209, but didn't find unknown_next_peer")
+        return PayResult(Result.FAILED, err.details(), code, amount, invoice)
+
+    print(f'unhandled xpay result code: {code}')
+    raise Exception('add handler for xpay {code}: {erro.details()}')
+
+
+def pay_with_xpay(node_id, amount=1000000, timeout=10):
+    """Make a single xpay attempt via grpc and translate the error response to
+    a probe result."""
+    invoice = testinvoice(node_id, amount)
+
+    request = node_pb2.XpayRequest()
+    request.invstring = invoice
+    request.retry_for = timeout
+    # FIXME: Set the maxfee
+    # request.maxfee = node_pb2.Amount(int(amount*.02))
+    try:
+        # We should never success here
+        result = stub.Xpay(request)
+    except grpc._channel._InactiveRpcError as err:
+        return process_xpay_result(err, amount, invoice)
+
+    raise Exception("this payment should not have succeeded.")
+
+
+def process_pay_result(err, amount, invoice):
+    """Process a pay plugin attempt via grpc.  Translate the response to an
+    appropriate probe result."""
+    pattern = r"code: Some\((\d{3})\)"
+    re_error_code = re.search(pattern, err.details())
+    if re_error_code:
+        code = int(re_error_code.group(1))
+    else:
+        raise Exception(f"Couldn't extract the xpay error from {err.details()}")
+    print(code)
+    if code == 203:
+        # A CLN node running the paytest plugin will r2yyeturn 0x400F:
+        # incorrect_or_unknown_payment_details once it agregates all parts
+        return PayResult(Result.SUCCESS, err.details(), code, amount, invoice)
+    elif code == 209:
+        print(err)
+        import sys
+        sys.exit(0)
+    elif code == 210:
+        print(err)
+        return PayResult(Result.UNKNOWN, err.details(), code, amount, invoice)
+    print(f'unhandled pay result code: {code}')
+    return PayResult(Result.FAILED, "", code, amount, invoice)
+
+
+def pay_with_pay(node_id, amount=1000000, timeout=10):
+    invoice = testinvoice(node_id, amount)
+
+    request = node_pb2.PayRequest()
+    request.bolt11 = invoice
+    request.retry_for = timeout
+    # FIXME: Set the maxfee
+    # request.maxfee = node_pb2.Amount(int(amount*.02))
+
+    try:
+        stub.Pay(request)
+    except grpc._channel._InactiveRpcError as err:
+        return process_pay_result(err, amount, invoice)
+
+    raise Exception("this payment should not have succeeded.")
 
 
 def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
@@ -142,11 +234,9 @@ def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
     if plugin not in ['pay', 'xpay']:
         raise Exception(f'{plugin} call support needs to be added')
     if plugin == 'pay':
-        pay_command = ['lightning-cli', 'pay', '-k', f'bolt11={invoice}',
-                       f'retry_for={timeout}', 'maxfeepercent=2']
+        return pay_with_pay(node_id, amount, timeout)
     elif plugin == 'xpay':
-        pay_command = ['lightning-cli', 'xpay', '-k', f'invstring={invoice}',
-                       f'retry_for={timeout}', f'maxfee={int(amount*.02)}']
+        return pay_with_xpay(node_id, amount, timeout)
 
     pay_result = subprocess.run(pay_command, check=False, timeout=timeout*2+60,
                                 stderr=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -212,7 +302,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     if plugin == 'pay':
         timeout = 10
     else:
-        timeout = 40
+        timeout = 60
     request = node_pb2.ListnodesRequest()
     request.id=bytes.fromhex(node_id)
     nodes = stub.ListNodes(request).nodes
@@ -230,12 +320,13 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
         # more time. Xpay fails fast, so a retry is unneeded.
         print('first attempt failed, retrying with longer timeout.')
         start_time = time.time()
-        pay = make_a_payment(node_id, amount, plugin=plugin, timeout=40)
+        pay = make_a_payment(node_id, amount, plugin=plugin, timeout=60)
 
     pay.amount_msat = amount
 
     # if pay.result == Result.FAILED:
     #     print(pay.rpc_response)
+    # FIXME: Move this to process xpay result.
     pay_attempts = listsendpays_data(invoice=pay.invoice)
     # print(pay_attempts)
     # if plugin == 'xpay':
@@ -248,7 +339,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
         print(pay)
         print(pay.rpc_response)
         # raise Exception("No htlc created to attempt this payment")
-        if pay.rpc_response['code'] == 205 and 'message' in pay.rpc_response:
+        if pay.code == 205 and 'message' in pay.rpc_response:
             # Xpay gives up here with no usable paths to try.
             if 'We could not find a usable set of paths' in pay.rpc_response['message']:
                 print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
@@ -259,37 +350,48 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
               f' attempts={len(pay_attempts)}')
         raise Exception("didn't try a payment?")
 
-    pay.htlc_amount_msat = int(pay_attempts[-1]['amountMsat']['msat'])
-    pay.htlc_total_msat = int(pay_attempts[-1]['amountSentMsat']['msat'])
-    if pay.htlc_amount_msat >= amount:
-        pay.result = Result.SUCCESS
-        pay.paid_msat = pay.htlc_amount_msat
+    if pay.result in [Result.SUCCESS, Result.PARTIAL]:
+        # FIXME: For an mpp (versus a retry) we should check more than just the
+        # last htlc.  Then we have to make sure each htlc reached the route
+        # hint though.
+        pay.htlc_amount_msat = int(pay_attempts[-1]['amountMsat']['msat'])
+        pay.htlc_total_msat = int(pay_attempts[-1]['amountSentMsat']['msat'])
+        if pay.htlc_amount_msat >= amount:
+            pay.result = Result.SUCCESS
+            pay.paid_msat = pay.htlc_amount_msat
+    else:
+        pass
+        # FIXME: do I already populate the htlc_amount_msat field for a failure?
     # FIXME: extract details for pay plugin attempts also.
 
     elapsed = time.time() - start_time
 
-    print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
-          f'fee={pay.htlc_total_msat - pay.htlc_amount_msat} '
-          f'({(pay.htlc_total_msat - pay.htlc_amount_msat) / pay.htlc_amount_msat:.4%})'
-          f' attempts={len(pay_attempts)}, duration={elapsed:.3}s')
-    if pay.result is not Result.SUCCESS:
-        print(pay.rpc_response)
-        print(pay.invoice)
-        print(pay_attempts)
+    if pay.result in [Result.PARTIAL, Result.SUCCESS]:
+        print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
+              f'fee={pay.htlc_total_msat - pay.htlc_amount_msat} '
+              f'({(pay.htlc_total_msat - pay.htlc_amount_msat) / pay.htlc_amount_msat:.4%})'
+              f' attempts={len(pay_attempts)}, duration={elapsed:.3f}s')
+    else:
+        print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
+              f' attempts={len(pay_attempts)}, duration={elapsed:.3f}s')
+    # if pay.result is not Result.SUCCESS:
+    #     print(pay.rpc_response)
+    #     print(pay.invoice)
+    #     print(pay_attempts)
+    #     print('')
 
 
 def run():
     """Execute payment attempts to a list of target nodes."""
 
-    big = 50000000
-    small = 1000000
-
     payment_plugin = "xpay"
-    size = small
+    # xpay will sometimes split payments as small as 1000sat.  Without a way to
+    # ask to avoid mpp, we have to keep the payment small.
+    size = 100000
     print(test_info(payment_plugin, size))
     print(f"started {time.asctime(time.localtime())}")
     start_time = time.time()
-    # test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7')
+    test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7', plugin=payment_plugin, amount=size)
 
     # Bitrefill Routing
     test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin=payment_plugin, amount=size)
