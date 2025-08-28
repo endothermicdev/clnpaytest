@@ -168,8 +168,9 @@ def pay_with_xpay(node_id, amount=1000000, timeout=10):
     request = node_pb2.XpayRequest()
     request.invstring = invoice
     request.retry_for = timeout
-    # FIXME: Set the maxfee
-    # request.maxfee = node_pb2.Amount(int(amount*.02))
+    # FIXME: Set the maxfee - AttributeError: Assignment not allowed to message
+    # field "maxfee" in protocol message object.
+    # request.maxfee = Amount(msat=int(amount*.02))
     try:
         # We should never success here
         result = stub.Xpay(request)
