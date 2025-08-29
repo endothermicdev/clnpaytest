@@ -4,43 +4,76 @@ import re
 import subprocess
 import time
 
-# from pyln.client import Millisatoshi
-# from pyln.proto.invoice import (
-#     Invoice, RouteHint, RouteHintSet, bech32_encode, bitarray_to_u5, bitstring,
-#     coincurve, encode_fallback, hashlib, shorten_amount, tagged, tagged_bytes)
-# from pyln.proto.onion import RoutingOnion, chacha20_stream, ecdh, TlvPayload
-
 from fakeinvoice import testinvoice
 from enum import Enum
 
 from pathlib import Path
 import grpc
-from pyln.grpc import node_pb2_grpc, node_pb2
+from pyln.grpc import node_pb2_grpc, node_pb2, Amount
 from google.protobuf.json_format import MessageToDict
-
-GRPC_PORT = 9736
-
-p = Path.home() / ".lightning/bitcoin"
-cert_path = p / "client.pem"
-key_path = p / "client-key.pem"
-ca_cert_path = p / "ca.pem"
-
-creds = grpc.ssl_channel_credentials(
-    root_certificates=ca_cert_path.open('rb').read(),
-    private_key=key_path.open('rb').read(),
-    certificate_chain=cert_path.open('rb').read()
-)
-
-channel = grpc.secure_channel(
-	f"localhost:{GRPC_PORT}",
-	creds,
-	options=(('grpc.ssl_target_name_override', 'cln'),)
-)
-stub = node_pb2_grpc.NodeStub(channel)
+import glclient
 
 
-def test_info(pay_plugin: str, size_msat: int):
-    info = stub.Getinfo(node_pb2.GetinfoRequest())
+stub = None
+signer = None
+scheduler = None
+node = None
+
+
+def init_grpc_node():
+    """Initialize connection to a local node via grpc"""
+
+    GRPC_PORT = 9736
+
+    p = Path.home() / ".lightning/bitcoin"
+    cert_path = p / "client.pem"
+    key_path = p / "client-key.pem"
+    ca_cert_path = p / "ca.pem"
+
+    creds = grpc.ssl_channel_credentials(
+            root_certificates=ca_cert_path.open('rb').read(),
+            private_key=key_path.open('rb').read(),
+            certificate_chain=cert_path.open('rb').read()
+            )
+
+    channel = grpc.secure_channel(
+            f"localhost:{GRPC_PORT}",
+            creds,
+            options=(('grpc.ssl_target_name_override', 'cln'),)
+            )
+    global stub
+    stub = node_pb2_grpc.NodeStub(channel)
+
+
+def init_gl_node():
+    seed_loc = "/home/alex/coding/glnode/seed2"
+    device_creds_loc = "/home/alex/coding/glnode/device_creds2"
+
+    with open(seed_loc, "rb") as f:
+        seed = f.read()
+        print(f"have seed: {bytes.hex(seed)}")
+
+    print(bytes.hex(seed))
+
+    with open(device_creds_loc, "rb") as f:
+        device_creds = glclient.Credentials.from_bytes(f.read())
+        print("have device credentials")
+
+    global signer
+    global scheduler
+    global node
+    signer = glclient.Signer(seed, "bitcoin", device_creds)
+    scheduler = glclient.Scheduler("bitcoin", device_creds)
+    node = scheduler.node()
+
+    return (signer, scheduler, node)
+
+
+def test_info(pay_plugin: str, size_msat: int, mode: str):
+    if mode == 'grpc':
+        info = stub.Getinfo(node_pb2.GetinfoRequest())
+    elif mode == 'glclient':
+        info = node.get_info()
     return(f"Running payment test {size_msat:,}msat with {pay_plugin} - "
            f"via {info.id.hex()} ({info.alias})")
 
@@ -71,10 +104,15 @@ class PayResult:
         return f'<self.result, self.paid_msat, self.invoice>'
 
 
-def available_htlc_slots():
+def available_htlc_slots(mode='grpc'):
     """minimum htlc slots available when using any channel"""
 
-    listpeerchannels = stub.ListPeerChannels(node_pb2.ListpeerchannelsRequest())
+    if mode == 'grpc':
+        listpeerchannels = stub.ListPeerChannels(node_pb2.ListpeerchannelsRequest())
+    elif mode == 'glclient':
+        listpeerchannels = node.list_peer_channels()
+        print('fixme: figure out how to list active htlcs')
+        return 8
     channels = MessageToDict(listpeerchannels)['channels']
     max_htlcs = 483
     for channel in channels:
@@ -112,7 +150,7 @@ def wait_pending(timeout: int):
         if _ == 239:
             raise Exception(f'Previous payment attempt has not cleared after 120s: {pending}')
 
-def listsendpays_data(invoice=None, label=None):
+def listsendpays_data(invoice=None, label=None, mode='grpc'):
     """Fetch and filter listsendpays output by the payment invoice."""
     if not invoice and not label:
         return []
@@ -122,7 +160,11 @@ def listsendpays_data(invoice=None, label=None):
 
     attempts = []
 
-    listsendpays = stub.ListSendPays(node_pb2.ListsendpaysRequest())
+    if mode == 'grpc':
+        listsendpays = stub.ListSendPays(node_pb2.ListsendpaysRequest())
+    if mode == 'glclient':
+        # FIXME: query the specific invoice
+        listsendpays = node.list_send_pays()
 
     for pay in MessageToDict(listsendpays)['payments']:
         if 'bolt11' in pay and pay['bolt11'] == invoice:
@@ -160,9 +202,12 @@ def process_xpay_result(err, amount, invoice: str):
     raise Exception('add handler for xpay {code}: {erro.details()}')
 
 
-def pay_with_xpay(node_id, amount=1000000, timeout=10):
+def pay_with_xpay(node_id, amount=1000000, timeout=10, mode='grpc'):
     """Make a single xpay attempt via grpc and translate the error response to
     a probe result."""
+    if mode =='glclient':
+        print("Fixme: Can't pay with xpay via glclient")
+        raise Exception('Xpay not supported with gl-client-py')
     invoice = testinvoice(node_id, amount)
 
     request = node_pb2.XpayRequest()
@@ -180,7 +225,7 @@ def pay_with_xpay(node_id, amount=1000000, timeout=10):
     raise Exception("this payment should not have succeeded.")
 
 
-def process_pay_result(err, amount, invoice):
+def process_pay_result(err, amount, invoice, mode='grpc'):
     """Process a pay plugin attempt via grpc.  Translate the response to an
     appropriate probe result."""
     pattern = r"code: Some\((\d{3})\)"
@@ -190,14 +235,17 @@ def process_pay_result(err, amount, invoice):
     else:
         raise Exception(f"Couldn't extract the xpay error from {err.details()}")
     print(code)
+    # Greenlight specific
+    if mode == 'glclient' and code == 205:
+        if 'The source has disabled 1 of 1 channels, leaving capacity only 0msat' in err.details():
+            # FIXME: This may not be success, but seems likely.  Need to confirm "source" == route hint node
+            return PayResult(Result.SUCCESS, err.details(), code, amount, invoice)
     if code == 203:
         # A CLN node running the paytest plugin will r2yyeturn 0x400F:
         # incorrect_or_unknown_payment_details once it agregates all parts
         return PayResult(Result.SUCCESS, err.details(), code, amount, invoice)
     elif code == 209:
         print(err)
-        import sys
-        sys.exit(0)
     elif code == 210:
         print(err)
         return PayResult(Result.UNKNOWN, err.details(), code, amount, invoice)
@@ -205,24 +253,30 @@ def process_pay_result(err, amount, invoice):
     return PayResult(Result.FAILED, "", code, amount, invoice)
 
 
-def pay_with_pay(node_id, amount=1000000, timeout=10):
+def pay_with_pay(node_id, amount=1000000, timeout=10, mode='grpc'):
     invoice = testinvoice(node_id, amount)
 
-    request = node_pb2.PayRequest()
-    request.bolt11 = invoice
-    request.retry_for = timeout
-    # FIXME: Set the maxfee
-    # request.maxfee = node_pb2.Amount(int(amount*.02))
-
-    try:
-        stub.Pay(request)
-    except grpc._channel._InactiveRpcError as err:
-        return process_pay_result(err, amount, invoice)
+    if mode == 'grpc':
+        request = node_pb2.PayRequest()
+        request.bolt11 = invoice
+        request.retry_for = timeout
+        # FIXME: Set the maxfee
+        try:
+            stub.Pay(request)
+        except grpc._channel._InactiveRpcError as err:
+            return process_pay_result(err, amount, invoice, mode=mode)
+    elif mode == 'glclient':
+        # FIXME: add maxfee
+        # FIXME: add try..except block
+        try:
+            request = node.pay(invoice)
+        except ValueError as err:
+            return process_pay_result(err, amount, invoice, mode=mode)
 
     raise Exception("this payment should not have succeeded.")
 
 
-def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
+def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10, mode='grpc'):
     """Single payment attempt with pay or xpay"""
     if available_htlc_slots() < 3:
         print('too few htlc slots avialable')
@@ -235,67 +289,20 @@ def make_a_payment(node_id, amount=1000000, plugin="pay", timeout=10):
     if plugin not in ['pay', 'xpay']:
         raise Exception(f'{plugin} call support needs to be added')
     if plugin == 'pay':
-        return pay_with_pay(node_id, amount, timeout)
+        return pay_with_pay(node_id, amount, timeout, mode=mode)
     elif plugin == 'xpay':
-        return pay_with_xpay(node_id, amount, timeout)
-
-    pay_result = subprocess.run(pay_command, check=False, timeout=timeout*2+60,
-                                stderr=subprocess.PIPE, stdout=subprocess.PIPE)
-    if plugin == 'pay':
-        assert pay_result.returncode == 1
-    # print(pay_result)
-    pay_output = json.loads(pay_result.stdout)
-    faux_node = '026a04ab98d9e4774ad806e302dddeb63bea16b5cb5f223ee77478e861bb583eb3'
-
-    if pay_output['code'] == 203:
-        print(pay_output)
-        # A CLN node running the paytest plugin will return 0x400F:
-        # incorrect_or_unknown_payment_details once it agregates all parts
-        if plugin == 'xpay' and 'incorrect_or_unknown_payment_details' in pay_output['message']:
-            return PayResult(Result.SUCCESS, pay_output, amount, invoice=invoice)
-        if pay_output['failcode'] == 16399 and pay_output['erring_node'] == faux_node:
-            return PayResult(Result.SUCCESS, pay_output, amount, invoice=invoice)
-        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
-
-    # xpay - disabled channels on route
-    # {'code': 205, 'message': 'Failed: We could not find a usable set of paths.  The shortest path is 905987x1167x0->858132x1647x1->904965x1107x0->1x1x1, but 904965x1107x0/0 marked disabled by gossip message.'}
-    if pay_output['code'] == 205:
-        if "Failed: We could not find a usable set of paths." in pay_output['message']:
-            # We don't have the htlc amount in the xpay response
-            return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
-
-    # xpay - probe success - unknown_next_peer
-    # "message": "Failed after 1 attempts. We got a weird error (unknown_next_peer) for the invoice\'s route hint (1x1x1/1): disabling it for this payment. Then routing failed: We could not find a usable set of paths.  The destination has disabled 1 of 1 channels, leaving capacity only 0msat of 102000000msat."
-    if pay_output['code'] == 209:
-        if "(unknown_next_peer) for the invoice's route hint (1x1x1" in pay_output['message']:
-            # We don't have the htlc amount in the xpay response
-            return PayResult(Result.PARTIAL, pay_output, 0, invoice=invoice)
-        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
-
-    # Multipart payment response
-    if pay_output['code'] == 210:
-        node_reached = False
-        for part in pay_output['attempts']:
-            if f'Unknown destination {faux_node}' in part['failreason']:
-                if part['amount_msat'] == amount:
-                    print(f'{node_id}: probe successful ({amount}sat)')
-                    return PayResult(Result.SUCCESS, pay_output,
-                                     part['amount_msat'], invoice=invoice)
-                print(f'{node_id}: inconclusive (mpp attempted, at least one of which arrived)')
-                return PayResult(Result.PARTIAL, pay_output, part['amount_msat'])
-        return PayResult(Result.FAILED, pay_output, 0, invoice=invoice)
-
-    raise Exception(f'unhandled pay response code: {pay_output}')
+        return pay_with_xpay(node_id, amount, timeout, mode=mode)
+    raise Exception('select either `pay` or `xpay` for pay plugin')
 
 
-def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
+def test_single_node_payment(node_id, amount=1000000, plugin='pay', mode='grpc'):
     """Create an invoice to a fake node behind a target node and ask core
     lightning to attempt a payment to it."""
 
     # Allow time for pending htlcs to clear from previous attmepts
-    if available_htlc_slots() < 3:
+    if available_htlc_slots(mode=mode) < 3:
         for _ in range(180):
-            if available_htlc_slots() > 3:
+            if available_htlc_slots(mode=mode) > 3:
                 break
             time.sleep(1)
         raise Exception('too few htlc slots avialable')
@@ -304,9 +311,17 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
         timeout = 10
     else:
         timeout = 60
-    request = node_pb2.ListnodesRequest()
-    request.id=bytes.fromhex(node_id)
-    nodes = stub.ListNodes(request).nodes
+    if mode == 'grpc':
+        request = node_pb2.ListnodesRequest()
+        request.id=bytes.fromhex(node_id)
+        nodes = stub.ListNodes(request).nodes
+    elif mode == 'glclient':
+        # FIXME: get listnodes rpc working over Greenlight
+        # nodes = node.list_nodes(bytes.fromhex(node_id))
+        request = node_pb2.ListnodesRequest()
+        request.id=bytes.fromhex(node_id)
+        nodes = stub.ListNodes(request).nodes
+
     if len(nodes) < 1:
         raise Exception(f"Could not find node {node_id} in gossip")
     alias = nodes[0].alias
@@ -314,7 +329,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     print(f'testing {node_id}: {alias}')
 
     start_time = time.time()
-    pay = make_a_payment(node_id, amount, plugin=plugin, timeout=timeout)
+    pay = make_a_payment(node_id, amount, plugin=plugin, timeout=timeout, mode=mode)
     if pay.result == Result.FAILED and plugin == 'pay':
         # The initial attempt is quick to minimize wasted pay plugin retries
         # when the probe was in fact successful. If it actually fails, give it
@@ -328,7 +343,7 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     # if pay.result == Result.FAILED:
     #     print(pay.rpc_response)
     # FIXME: Move this to process xpay result.
-    pay_attempts = listsendpays_data(invoice=pay.invoice)
+    pay_attempts = listsendpays_data(invoice=pay.invoice, mode=mode)
     # print(pay_attempts)
     # if plugin == 'xpay':
     # xpay doesn't provide a payment id or label to correlate the attempt
@@ -347,9 +362,8 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
                       f' attempts={len(pay_attempts)}')
             return
             # FIXME: test running out of paths with pay
-        print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
-              f' attempts={len(pay_attempts)}')
-        raise Exception("didn't try a payment?")
+        print("didn't try a payment?")
+        pay.result = Result.FAILED
 
     if pay.result in [Result.SUCCESS, Result.PARTIAL]:
         # FIXME: For an mpp (versus a retry) we should check more than just the
@@ -382,58 +396,63 @@ def test_single_node_payment(node_id, amount=1000000, plugin='pay'):
     #     print('')
 
 
-def run():
+def run(mode='grpc'):
     """Execute payment attempts to a list of target nodes."""
 
-    payment_plugin = "xpay"
+    assert mode in ['grpc', 'glclient']
+    payment_plugin = "pay"
+    init_gl_node()
+    signer.run_in_thread()
+    # FIXME: fully remove glclient mode dependency on this node
+    init_grpc_node()
     # xpay will sometimes split payments as small as 1000sat.  Without a way to
     # ask to avoid mpp, we have to keep the payment small.
     size = 100000
-    print(test_info(payment_plugin, size))
+    print(test_info(payment_plugin, size, mode=mode))
     print(f"started {time.asctime(time.localtime())}")
     start_time = time.time()
-    test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7', plugin=payment_plugin, amount=size, mode=mode)
 
     # Bitrefill Routing
-    test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin=payment_plugin, amount=size)
+    test_single_node_payment('030c3f19d742ca294a55c00376b3b355c3c90d61c6b6b39554dbc7ac19b141c14f', plugin=payment_plugin, amount=size, mode='grpc')
     # tippin.me
-    test_single_node_payment('03c2abfa93eacec04721c019644584424aab2ba4dff3ac9bdab4e9c97007491dda', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03c2abfa93eacec04721c019644584424aab2ba4dff3ac9bdab4e9c97007491dda', plugin=payment_plugin, amount=size, mode='grpc')
     # OpenNode.com
-    test_single_node_payment('03abf6f44c355dec0d5aa155bdbdd6e0c8fefe318eff402de65c6eb2e1be55dc3e', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03abf6f44c355dec0d5aa155bdbdd6e0c8fefe318eff402de65c6eb2e1be55dc3e', plugin=payment_plugin, amount=size, mode='grpc')
     # WalletOfSatoshi.com
-    test_single_node_payment('035e4ff418fc8b5554c5d9eea66396c227bd429a3251c8cbc711002ba215bfc226', plugin=payment_plugin, amount=size)
+    test_single_node_payment('035e4ff418fc8b5554c5d9eea66396c227bd429a3251c8cbc711002ba215bfc226', plugin=payment_plugin, amount=size, mode='grpc')
     # Boltz
-    test_single_node_payment('026165850492521f4ac8abd9bd8088123446d126f648ca35e60f88177dc149ceb2', plugin=payment_plugin, amount=size)
+    test_single_node_payment('026165850492521f4ac8abd9bd8088123446d126f648ca35e60f88177dc149ceb2', plugin=payment_plugin, amount=size, mode='grpc')
     # Boltz|CLN
-    test_single_node_payment('02d96eadea3d780104449aca5c93461ce67c1564e2e1d73225fa67dd3b997a6018', plugin=payment_plugin, amount=size)
+    test_single_node_payment('02d96eadea3d780104449aca5c93461ce67c1564e2e1d73225fa67dd3b997a6018', plugin=payment_plugin, amount=size, mode='grpc')
     # breez.diem.lsp
-    test_single_node_payment('0264a62a4307d701c04a46994ce5f5323b1ca28c80c66b73c631dbcb0990d6e835', plugin=payment_plugin, amount=size)
+    test_single_node_payment('0264a62a4307d701c04a46994ce5f5323b1ca28c80c66b73c631dbcb0990d6e835', plugin=payment_plugin, amount=size, mode='grpc')
     # ACINQ
-    test_single_node_payment('03864ef025fde8fb587d989186ce6a4a186895ee44a926bfc370e2c366597a3f8f', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03864ef025fde8fb587d989186ce6a4a186895ee44a926bfc370e2c366597a3f8f', plugin=payment_plugin, amount=size, mode='grpc')
     # Binance
-    test_single_node_payment('03a1f3afd646d77bdaf545cceaf079bab6057eae52c6319b63b5803d0989d6a72f', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03a1f3afd646d77bdaf545cceaf079bab6057eae52c6319b63b5803d0989d6a72f', plugin=payment_plugin, amount=size, mode='grpc')
     # bfx-lnd0
-    test_single_node_payment('033d8656219478701227199cbd6f670335c8d408a92ae88b962c49d4dc0e83e025', plugin=payment_plugin, amount=size)
+    test_single_node_payment('033d8656219478701227199cbd6f670335c8d408a92ae88b962c49d4dc0e83e025', plugin=payment_plugin, amount=size, mode='grpc')
     # bfx-lnd1
-    test_single_node_payment('03cde60a6323f7122d5178255766e38114b4722ede08f7c9e0c5df9b912cc201d6', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03cde60a6323f7122d5178255766e38114b4722ede08f7c9e0c5df9b912cc201d6', plugin=payment_plugin, amount=size, mode='grpc')
     # Kraken
-    test_single_node_payment('02f1a8c87607f415c8f22c00593002775941dea48869ce23096af27b0cfdcc0b69', plugin=payment_plugin, amount=size)
+    test_single_node_payment('02f1a8c87607f415c8f22c00593002775941dea48869ce23096af27b0cfdcc0b69', plugin=payment_plugin, amount=size, mode='grpc')
     # Azteco
-    test_single_node_payment('02abfbe63425b1ba4f245af72a0a85ba16cd13365704655b2abfc13e53ad338e02', plugin=payment_plugin, amount=size)
+    test_single_node_payment('02abfbe63425b1ba4f245af72a0a85ba16cd13365704655b2abfc13e53ad338e02', plugin=payment_plugin, amount=size, mode='grpc')
     # okx
-    test_single_node_payment('0294ac3e099def03c12a37e30fe5364b1223fd60069869142ef96580c8439c2e0a', plugin=payment_plugin, amount=size)
+    test_single_node_payment('0294ac3e099def03c12a37e30fe5364b1223fd60069869142ef96580c8439c2e0a', plugin=payment_plugin, amount=size, mode='grpc')
     # block
-    test_single_node_payment('027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190', plugin=payment_plugin, amount=size)
+    test_single_node_payment('027100442c3b79f606f80f322d98d499eefcb060599efc5d4ecb00209c2cb54190', plugin=payment_plugin, amount=size, mode='grpc')
     # Strike
-    test_single_node_payment('03c8e5f583585cac1de2b7503a6ccd3c12ba477cfd139cd4905be504c2f48e86bd', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03c8e5f583585cac1de2b7503a6ccd3c12ba477cfd139cd4905be504c2f48e86bd', plugin=payment_plugin, amount=size, mode='grpc')
     # River 1
-    test_single_node_payment('03037dc08e9ac63b82581f79b662a4d0ceca8a8ca162b1af3551595b8f2d97b70a', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03037dc08e9ac63b82581f79b662a4d0ceca8a8ca162b1af3551595b8f2d97b70a', plugin=payment_plugin, amount=size, mode='grpc')
     # River 2
-    test_single_node_payment('03aab7e9327716ee946b8fbfae039b0db85356549e72c5cca113ea67893d0821e5', plugin=payment_plugin, amount=size)
+    test_single_node_payment('03aab7e9327716ee946b8fbfae039b0db85356549e72c5cca113ea67893d0821e5', plugin=payment_plugin, amount=size, mode='grpc')
     # Blockstream Store
-    test_single_node_payment('02df5ffe895c778e10f7742a6c5b8a0cefbe9465df58b92fadeb883752c8107c8f', plugin=payment_plugin, amount=size)
+    test_single_node_payment('02df5ffe895c778e10f7742a6c5b8a0cefbe9465df58b92fadeb883752c8107c8f', plugin=payment_plugin, amount=size, mode='grpc')
     # Nicehash
-    test_single_node_payment('037659a0ac8eb3b8d0a720114efc861d3a940382dcfa1403746b4f8f6b2e8810ba', plugin=payment_plugin, amount=size)
+    test_single_node_payment('037659a0ac8eb3b8d0a720114efc861d3a940382dcfa1403746b4f8f6b2e8810ba', plugin=payment_plugin, amount=size, mode='grpc')
 
     elapsed = int(time.time() - start_time)
     print(f"completed test payments in {elapsed}s")
@@ -443,4 +462,4 @@ def run():
 
 
 if __name__ == '__main__':
-    run()
+    run(mode='grpc')
