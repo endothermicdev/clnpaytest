@@ -16,7 +16,7 @@ from pyln.proto.primitives import PrivateKey, Secret
 
 # Something we don't have a preimage for, and allows downstream nodes
 # to recognize this as a test payment.
-PAYMENT_HASH = b"AA" * 32
+PAYMENT_HASH = "AA" * 16 + os.urandom(16).hex()
 
 # The private key used for the final hop. Well-known so the
 # penultimate hop can decode the onion.
