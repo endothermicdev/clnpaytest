@@ -229,7 +229,7 @@ def process_xpay_result(err, amount, invoice: str) -> PayResult:
     else:
         raise Exception(f"Couldn't extract the xpay error from {err.details()}")
     if code == 203:
-        # A CLN node running the paytest plugin will r2yyeturn 0x400F:
+        # A CLN node running the paytest plugin will return 0x400F:
         # incorrect_or_unknown_payment_details once it agregates all parts
         return PayResult(Result.SUCCESS, err.details(), code, amount, invoice)
 
