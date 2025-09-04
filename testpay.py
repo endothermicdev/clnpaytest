@@ -129,22 +129,30 @@ def available_htlc_slots(mode='grpc'):
     return max_htlcs
 
 
-def pending_payments():
-    """HTLCs still in flight from ongoing payment attempts."""
+def pending_payments(invoice: str=None):
+    """HTLCs still in flight from ongoing payment attempts. Optionally filter
+    by a specific invoice."""
 
     request = node_pb2.ListsendpaysRequest()
     request.status = node_pb2.ListsendpaysRequest.ListsendpaysStatus.PENDING
     listsendpays = stub.ListSendPays(request)
     pending = MessageToDict(listsendpays)
     if 'payments' in pending:
-        return pending['payments']
+        filtered_by_invoice = []
+        for payment in pending['payments']:
+            if invoice:
+                if invoice not in payment['bolt11']:
+                    continue
+            filtered_by_invoice.append(payment)
+        return filtered_by_invoice
     return []
 
 
-def wait_pending(timeout: int):
-    """Wait up for htlcs from ongoing payment attempts to clear."""
+def wait_pending(timeout: int, invoice=None):
+    """Wait up for htlcs from ongoing payment attempts to clear.  Optionally
+    accept an invoice and wait for that pending payment specifically."""
     for _ in range(0, int(2 * timeout)):
-        pending = pending_payments()
+        pending = pending_payments(invoice)
         if len(pending) < 1:
             break
         time.sleep(0.5)
@@ -353,10 +361,10 @@ def make_a_payment(node_id,
         print('too few htlc slots avialable')
         raise Exception('Too few outbound htlc slots available')
 
-    # Xpay only does one payment attempt at a time.
-    wait_pending(120)
-
     invoice = testinvoice(node_id, amount)
+    # Xpay only does one payment attempt at a time.
+    wait_pending(120, invoice=invoice)
+
     if plugin not in ['pay', 'xpay']:
         raise Exception(f'{plugin} call support needs to be added')
     if plugin == 'pay':
