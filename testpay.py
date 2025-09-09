@@ -265,6 +265,30 @@ def process_xpay_result(err, amount, invoice: str) -> PayResult:
     raise Exception('add handler for xpay {code}: {erro.details()}')
 
 
+def askrene_running(mode='grpc') -> bool:
+    """Askrene can become unresponsive.  Check that it's running before trying
+    to use xpay."""
+    if mode == 'glclient':
+        # FIXME: implement
+        return True
+    request = node_pb2.GetroutesRequest()
+    # FIXME: replace with our node info and run listpeerchannels to populate
+    # any target peer node with a channel.
+    request.source = bytes.fromhex('0350db628ae152a147996b59b06150593b7e6e596ebb5eddde95c4212dcb29185b')
+    request.destination = bytes.fromhex('03925ecce6de3ebcd5dfcc42c0eefc697ca136724225d4c32ee01b133cb87696c7')
+    request.amount_msat.msat = 1000
+    request.layers.append('auto.localchans')
+    request.maxfee_msat.msat = 50000
+    request.final_cltv = 40
+    try:
+        stub.GetRoutes(request, timeout=15)
+    except grpc._channel._InactiveRpcError as err:
+        print(err)
+        return False
+
+    return True
+
+
 def pay_with_xpay(node_id, amount=1000000, timeout=10, mode='grpc') -> PayResult:
     """Make a single xpay attempt via grpc and translate the error response to
     a probe result."""
@@ -279,11 +303,25 @@ def pay_with_xpay(node_id, amount=1000000, timeout=10, mode='grpc') -> PayResult
     # Without a specialized paytest plugin on the receiving node, only a single
     # HTLC can be tested at a time.  Don't split the payment.
     request.layers.append('auto.no_mpp_support')
-    request.maxfee.msat = min(int(amount * .02), 5000)
+    request.maxfee.msat = min(int(amount * 0.02), 10000)
+    if not askrene_running(mode):
+        print('Askrene not responding. Restart plugin.')
+        print('exiting')
+        import sys
+        sys.exit(1)
     try:
         # We should never success here
-        result = stub.Xpay(request)
+        result = stub.Xpay(request, timeout=int(timeout * 2 + 600))
+        # result = stub.Xpay(request)
     except grpc._channel._InactiveRpcError as err:
+        if err.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+            print("RPC timed out!")
+            print(err)
+            print(dir(err))
+            print("Handling timeout")
+            return PayResult(Result.FAILED, 'RPC deadline exceeded', 999, amount, invoice)
+
+        # Normal probe result (xpay fails as expected.)
         return process_xpay_result(err, amount, invoice)
 
     raise Exception(f"this payment should not have succeeded: {result}")
@@ -363,8 +401,12 @@ def make_a_payment(node_id,
 
     invoice = testinvoice(node_id, amount)
     # Xpay only does one payment attempt at a time.
-    wait_pending(120, invoice=invoice)
+    if mode == 'xpay':
+        wait_pending(300)
+    else:
+        wait_pending(120, invoice=invoice)
 
+    # FIXME: add invoice
     if plugin not in ['pay', 'xpay']:
         raise Exception(f'{plugin} call support needs to be added')
     if plugin == 'pay':
@@ -391,9 +433,8 @@ def postprocess_pay_attempt(pay: PayResult, plugin='xpay', mode='grpc'):
             if pay.code == 205 and 'message' in pay.rpc_response:
                 # Xpay gives up here with no usable paths to try.
                 if 'We could not find a usable set of paths' in pay.rpc_response['message']:
-                    print(f'{node_id} {pay.paid_msat}msat: {pay.result} '
-                          f' attempts={len(pay.attempts)}')
-                return
+                    pay.result = Result.FAILED
+                    return pay
                 # FIXME: test running out of paths with pay
             print("didn't try a payment?")
             pay.result = Result.FAILED
@@ -442,7 +483,7 @@ def test_single_node_payment(node_id, amount=1000000,
     if plugin == 'pay':
         timeout = 10
     else:
-        timeout = 180
+        timeout = 120
     if mode == 'grpc':
         request = node_pb2.ListnodesRequest()
         request.id=bytes.fromhex(node_id)
@@ -473,6 +514,11 @@ def test_single_node_payment(node_id, amount=1000000,
 
     pay.amount_msat = amount
 
+    if pay.code == 999:
+        elapsed = time.time() - start_time
+        print(f'{node_id_print} {pay.paid_msat}msat: {pay.result} '
+              f' attempts=?, duration={elapsed:.3f}s, rpc timed out')
+        return pay
     pay = postprocess_pay_attempt(pay, plugin=plugin, mode=mode)
 
     elapsed = time.time() - start_time
@@ -485,6 +531,9 @@ def test_single_node_payment(node_id, amount=1000000,
     else:
         print(f'{node_id_print} {pay.paid_msat}msat: {pay.result} '
               f' attempts={len(pay.attempts)}, duration={elapsed:.3f}s')
+    # There seems to be a minor race condition with xpay thinking the
+    # previous payment attempt has not yet resolved.
+    time.sleep(0.5)
     return pay
 
 
