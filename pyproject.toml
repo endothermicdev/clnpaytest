@@ -1,0 +1,20 @@
+[project]
+name = "testpay"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography>=45.0.6",
+    "gl-client==0.3.4",
+    "pyln-bolt7",
+    "pyln-client>=25.12.1",
+    "pyln-grpc-proto",
+    "pyln-proto",
+]
+
+[tool.uv.sources]
+pyln-proto = { path = "../../lightning/contrib/pyln-proto" }
+pyln-bolt7 = { path = "../../lightning/contrib/pyln-spec/bolt7" }
+pyln-grpc-proto = { path = "../../lightning/contrib/pyln-grpc-proto" }
+pyln-client = { path = "../../lightning/contrib/pyln-client" }
